@@ -1,0 +1,223 @@
+echo "# ML-Model" >> README.md
+git init
+git add README.md
+git commit -m "first commit"
+git branch -M main
+git remote add origin https://github.com/anvi2kulkarni2-code/ML-Model.git
+git push -u origin main
+import glob
+import os
+import time
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import streamlit as st
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.model_selection import KFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+
+# ==============================================================================
+# 1. PAGE CONFIG & CLINICAL HEADER
+# ==============================================================================
+st.set_page_config(
+    page_title="Bifurcation Hemodynamics Surrogate",
+    page_icon="🫀",
+    layout="wide",
+)
+
+st.title("🫀 Bifurcated Coronary Stenosis — ML Hemodynamics Predictor")
+st.markdown(
+    "Real-time **Degree-3 Polynomial Regression Surrogate Model** trained on"
+    " parametric **3D ANSYS Fluent CFD simulations** (`Re = 363.4`, `v = 0.12"
+    " m/s`, blood viscosity `0.0035 Pa·s`). Adjust the plaque sizes in the"
+    " sidebar to evaluate cross-branch pressure drops and hydraulic resistance"
+    " in milliseconds."
+)
+
+# ==============================================================================
+# 2. DYNAMIC CSV FILE LOADER (NO HARDCODED DATA)
+# ==============================================================================
+st.sidebar.header("📂 Dataset Source")
+uploaded_file = st.sidebar.file_uploader(
+    "Upload new ANSYS CSV (Optional)", type=["csv"]
+)
+
+
+@st.cache_data
+def load_and_clean_csv(file_source):
+  df_raw = pd.read_csv(file_source, comment="#")
+  p1_col = df_raw.columns[1]  # P1 - Main stenosis [mm]
+  p2_col = df_raw.columns[2]  # P2 - Side stenosis [mm]
+  col_low_1 = df_raw.columns[-3]  # P10 - Main outlet pressure [Pa]
+  col_low_2 = df_raw.columns[-2]  # P11 - Side outlet pressure [Pa]
+  col_high = df_raw.columns[-1]  # P12 - Inlet pressure [Pa]
+
+  df_clean = (
+      df_raw.drop_duplicates(subset=[p1_col, p2_col])
+      .sort_values(by=[p1_col, p2_col])
+      .reset_index(drop=True)
+  )
+
+  df_clean["P1_clean"] = df_clean[p1_col]
+  df_clean["P2_clean"] = df_clean[p2_col]
+  df_clean["Drop_Main"] = df_clean[col_high] - df_clean[col_low_1]
+  df_clean["Drop_Side"] = df_clean[col_high] - df_clean[col_low_2]
+  return df_clean
+
+
+if uploaded_file is not None:
+  df = load_and_clean_csv(uploaded_file)
+  data_label = f"Uploaded: {uploaded_file.name}"
+else:
+  csv_files = sorted(glob.glob("*.csv"))
+  if not csv_files:
+    st.error(
+        "⚠️ No `.csv` file found in the app folder! Place your exported ANSYS"
+        " `.csv` file in the same folder as `app.py` (or upload it in the"
+        " sidebar)."
+    )
+    st.stop()
+  default_csv = (
+      "ansys_data.csv" if "ansys_data.csv" in csv_files else csv_files[-1]
+  )
+  df = load_and_clean_csv(default_csv)
+  data_label = f"Loaded file: `{default_csv}`"
+
+
+# ==============================================================================
+# 3. AUTOMATIC MODEL TRAINING & 5-FOLD CV METRICS
+# ==============================================================================
+@st.cache_resource
+def train_surrogate(df_input):
+  X = df_input[["P1_clean", "P2_clean"]].values
+  y_main = df_input["Drop_Main"].values
+  y_side = df_input["Drop_Side"].values
+
+  cv = KFold(n_splits=min(5, len(df_input)), shuffle=True, random_state=42)
+
+  m_main = make_pipeline(
+      PolynomialFeatures(degree=3), StandardScaler(), Ridge(alpha=0.01)
+  )
+  m_side = make_pipeline(
+      PolynomialFeatures(degree=3), StandardScaler(), Ridge(alpha=0.01)
+  )
+
+  cv_r2_main = cross_val_score(m_main, X, y_main, cv=cv, scoring="r2").mean()
+  cv_r2_side = cross_val_score(m_side, X, y_side, cv=cv, scoring="r2").mean()
+
+  m_main.fit(X, y_main)
+  m_side.fit(X, y_side)
+
+  rmse_main = np.sqrt(mean_squared_error(y_main, m_main.predict(X)))
+  rmse_side = np.sqrt(mean_squared_error(y_side, m_side.predict(X)))
+
+  return m_main, m_side, cv_r2_main, cv_r2_side, rmse_main, rmse_side
+
+
+model_main, model_side, cv_main, cv_side, rmse_main, rmse_side = train_surrogate(
+    df
+)
+
+# ==============================================================================
+# 4. INTERACTIVE SIDEBAR CONTROLS
+# ==============================================================================
+st.sidebar.markdown("---")
+st.sidebar.header("🎛️ Stenosis Parameters")
+p1_min, p1_max = float(df["P1_clean"].min()), float(df["P1_clean"].max())
+p2_min, p2_max = float(df["P2_clean"].min()), float(df["P2_clean"].max())
+
+p1_val = st.sidebar.slider(
+    "Main Branch Plaque Height — P1 [mm]",
+    min_value=p1_min,
+    max_value=p1_max,
+    value=float(np.clip(3.5, p1_min, p1_max)),
+    step=0.05,
+)
+p2_val = st.sidebar.slider(
+    "Side Branch Plaque Height — P2 [mm]",
+    min_value=p2_min,
+    max_value=p2_max,
+    value=float(np.clip(3.5, p2_min, p2_max)),
+    step=0.05,
+)
+
+st.sidebar.markdown("---")
+st.sidebar.info(
+    f"**Active Dataset:** {len(df)} unique points\n\n"
+    f"({data_label})\n\n"
+    "**5-Fold CV Accuracy:**\n"
+    f"• Main Branch: **R² = {cv_main:.4f}** (RMSE {rmse_main:.2f} Pa)\n"
+    f"• Side Branch: **R² = {cv_side:.4f}** (RMSE {rmse_side:.2f} Pa)"
+)
+
+# ==============================================================================
+# 5. REAL-TIME INFERENCE & METRIC CARDS
+# ==============================================================================
+Q_flow = np.pi * (0.005**2) * 0.12  # 9.4248e-6 m^3/s
+
+t0 = time.perf_counter()
+pred_main = float(model_main.predict([[p1_val, p2_val]])[0])
+pred_side = float(model_side.predict([[p1_val, p2_val]])[0])
+infer_ms = (time.perf_counter() - t0) * 1000
+
+res_main = (pred_main / Q_flow) / 1e5
+res_side = (pred_side / Q_flow) / 1e5
+
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Main Outlet Drop (ΔP₁)", f"{pred_main:.2f} Pa")
+col2.metric("Main Hydraulic Resistance", f"{res_main:.2f} × 10⁵ Pa·s/m³")
+col3.metric("Side Outlet Drop (ΔP₂)", f"{pred_side:.2f} Pa")
+col4.metric("Side Hydraulic Resistance", f"{res_side:.2f} × 10⁵ Pa·s/m³")
+
+st.caption(
+    f"⚡ Surrogate Inference Time: **{infer_ms:.3f} ms** (vs. ~180,000 ms for"
+    f" 3D ANSYS Fluent solve) | Trained on **{len(df)}** CFD points"
+)
+
+# ==============================================================================
+# 6. LIVE INTERACTIVE CONTOUR MAPS
+# ==============================================================================
+p1_lin = np.linspace(p1_min, p1_max, 60)
+p2_lin = np.linspace(p2_min, p2_max, 60)
+P1_mesh, P2_mesh = np.meshgrid(p1_lin, p2_lin)
+grid_pts = np.c_[P1_mesh.ravel(), P2_mesh.ravel()]
+
+Z_main = model_main.predict(grid_pts).reshape(P1_mesh.shape)
+Z_side = model_side.predict(grid_pts).reshape(P1_mesh.shape)
+
+fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
+for ax, Z_data, title_str, p_val in [
+    (axes[0], Z_main, "Main Branch Pressure Drop (P12 - P10) [Pa]", pred_main),
+    (axes[1], Z_side, "Side Branch Pressure Drop (P12 - P11) [Pa]", pred_side),
+]:
+  cf = ax.contourf(
+      P1_mesh, P2_mesh, Z_data, levels=22, cmap="plasma", alpha=0.9
+  )
+  plt.colorbar(cf, ax=ax, label="Pressure Drop [Pa]")
+  ax.scatter(
+      df["P1_clean"],
+      df["P2_clean"],
+      color="white",
+      edgecolors="black",
+      s=35,
+      label=f"ANSYS CFD Points (n={len(df)})",
+  )
+  ax.scatter(
+      [p1_val],
+      [p2_val],
+      color="cyan",
+      marker="*",
+      s=260,
+      edgecolors="black",
+      zorder=5,
+      label=f"Calculated Drop ({p_val:.2f} Pa)",
+  )
+  ax.set_title(title_str, fontweight="bold")
+  ax.set_xlabel("Main Vessel Plaque Size — P1 [mm]")
+  ax.set_ylabel("Side Branch Plaque Size — P2 [mm]")
+  ax.legend(loc="lower right", fontsize=8.5)
+
+plt.tight_layout()
+st.pyplot(fig)
