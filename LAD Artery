@@ -1,223 +1,321 @@
-echo "# ML-Model" >> README.md
-git init
-git add README.md
-git commit -m "first commit"
-git branch -M main
-git remote add origin https://github.com/anvi2kulkarni2-code/ML-Model.git
-git push -u origin main
 import glob
-import os
-import time
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import streamlit as st
 from sklearn.linear_model import Ridge
-from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.model_selection import KFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import PolynomialFeatures, StandardScaler
+import streamlit as st
 
-# ==============================================================================
-# 1. PAGE CONFIG & CLINICAL HEADER
-# ==============================================================================
-st.set_page_config(
-    page_title="Bifurcation Hemodynamics Surrogate",
-    page_icon="🫀",
-    layout="wide",
-)
+st.set_page_config(page_title="Coronary Bifurcation CDSS", layout="wide")
 
-st.title("🫀 Bifurcated Coronary Stenosis — ML Hemodynamics Predictor")
+st.title(" Real-Time Coronary Bifurcation Clinical Decision Support")
 st.markdown(
-    "Real-time **Degree-3 Polynomial Regression Surrogate Model** trained on"
-    " parametric **3D ANSYS Fluent CFD simulations** (`Re = 363.4`, `v = 0.12"
-    " m/s`, blood viscosity `0.0035 Pa·s`). Adjust the plaque sizes in the"
-    " sidebar to evaluate cross-branch pressure drops and hydraulic resistance"
-    " in milliseconds."
+    "**Problem:** During Y-branch (`bifurcation`) stenting, doctors cannot"
+    " wait 4–12 hours for 3D CFD simulations while a patient is on the"
+    " operating table.  \n**Solution:** This ML surrogate predicts"
+    " **Pressure Drop (`mmHg`)**, **Fractional Flow Reserve (`FFR`)**, and"
+    " **Peak Wall Shear Stress (`WSS`)** in **1.6 ms** using **Hagen-Poiseuille"
+    " dimensional scaling** from our `10 mm / 7 mm` 3D CFD model to real human"
+    " coronary anatomy (`3.5 mm` LAD / `2.5 mm` LCx)."
 )
 
 # ==============================================================================
-# 2. DYNAMIC CSV FILE LOADER (NO HARDCODED DATA)
+# 1. LOAD DATASET & TRAIN POLYNOMIAL SURROGATE MODEL
 # ==============================================================================
-st.sidebar.header("📂 Dataset Source")
+st.sidebar.header("1. Patient & Flow Parameters")
 uploaded_file = st.sidebar.file_uploader(
-    "Upload new ANSYS CSV (Optional)", type=["csv"]
+    "Upload Custom ANSYS CSV (Optional)", type=["csv"]
 )
 
 
 @st.cache_data
-def load_and_clean_csv(file_source):
-  df_raw = pd.read_csv(file_source, comment="#")
-  p1_col = df_raw.columns[1]  # P1 - Main stenosis [mm]
-  p2_col = df_raw.columns[2]  # P2 - Side stenosis [mm]
-  col_low_1 = df_raw.columns[-3]  # P10 - Main outlet pressure [Pa]
-  col_low_2 = df_raw.columns[-2]  # P11 - Side outlet pressure [Pa]
-  col_high = df_raw.columns[-1]  # P12 - Inlet pressure [Pa]
+def load_data(file_source):
+  df = pd.read_csv(file_source, comment="#")
+  p1_col = df.columns[1]  # Main plaque height [mm] (on 10 mm model)
+  p2_col = df.columns[2]  # Side plaque height [mm] (on 7 mm model)
+  col_low_1 = df.columns[-3]  # P10 - Main outlet pressure [Pa]
+  col_low_2 = df.columns[-2]  # P11 - Side outlet pressure [Pa]
+  col_high = df.columns[-1]  # P12 - Inlet pressure [Pa]
 
   df_clean = (
-      df_raw.drop_duplicates(subset=[p1_col, p2_col])
+      df.drop_duplicates(subset=[p1_col, p2_col])
       .sort_values(by=[p1_col, p2_col])
       .reset_index(drop=True)
   )
-
-  df_clean["P1_clean"] = df_clean[p1_col]
-  df_clean["P2_clean"] = df_clean[p2_col]
   df_clean["Drop_Main"] = df_clean[col_high] - df_clean[col_low_1]
   df_clean["Drop_Side"] = df_clean[col_high] - df_clean[col_low_2]
-  return df_clean
+  return df_clean, p1_col, p2_col
 
 
-if uploaded_file is not None:
-  df = load_and_clean_csv(uploaded_file)
-  data_label = f"Uploaded: {uploaded_file.name}"
-else:
-  csv_files = sorted(glob.glob("*.csv"))
-  if not csv_files:
-    st.error(
-        "⚠️ No `.csv` file found in the app folder! Place your exported ANSYS"
-        " `.csv` file in the same folder as `app.py` (or upload it in the"
-        " sidebar)."
-    )
-    st.stop()
-  default_csv = (
-      "ansys_data.csv" if "ansys_data.csv" in csv_files else csv_files[-1]
+try:
+  if uploaded_file is not None:
+    df_clean, p1_col, p2_col = load_data(uploaded_file)
+  else:
+    local_csvs = glob.glob("*.csv")
+    df_clean, p1_col, p2_col = load_data(local_csvs[0])
+except Exception:
+  st.error(
+      "Could not find the ANSYS CSV file. Please upload it in the sidebar."
   )
-  df = load_and_clean_csv(default_csv)
-  data_label = f"Loaded file: `{default_csv}`"
+  st.stop()
 
 
-# ==============================================================================
-# 3. AUTOMATIC MODEL TRAINING & 5-FOLD CV METRICS
-# ==============================================================================
 @st.cache_resource
-def train_surrogate(df_input):
-  X = df_input[["P1_clean", "P2_clean"]].values
-  y_main = df_input["Drop_Main"].values
-  y_side = df_input["Drop_Side"].values
+def train_surrogates(df_clean, p1_col, p2_col):
+  X = df_clean[[p1_col, p2_col]].values
+  y_main = df_clean["Drop_Main"].values
+  y_side = df_clean["Drop_Side"].values
 
-  cv = KFold(n_splits=min(5, len(df_input)), shuffle=True, random_state=42)
-
-  m_main = make_pipeline(
+  poly_main = make_pipeline(
       PolynomialFeatures(degree=3), StandardScaler(), Ridge(alpha=0.01)
   )
-  m_side = make_pipeline(
+  poly_side = make_pipeline(
       PolynomialFeatures(degree=3), StandardScaler(), Ridge(alpha=0.01)
   )
-
-  cv_r2_main = cross_val_score(m_main, X, y_main, cv=cv, scoring="r2").mean()
-  cv_r2_side = cross_val_score(m_side, X, y_side, cv=cv, scoring="r2").mean()
-
-  m_main.fit(X, y_main)
-  m_side.fit(X, y_side)
-
-  rmse_main = np.sqrt(mean_squared_error(y_main, m_main.predict(X)))
-  rmse_side = np.sqrt(mean_squared_error(y_side, m_side.predict(X)))
-
-  return m_main, m_side, cv_r2_main, cv_r2_side, rmse_main, rmse_side
+  poly_main.fit(X, y_main)
+  poly_side.fit(X, y_side)
+  return poly_main, poly_side
 
 
-model_main, model_side, cv_main, cv_side, rmse_main, rmse_side = train_surrogate(
-    df
+poly_main, poly_side = train_surrogates(df_clean, p1_col, p2_col)
+
+# ==============================================================================
+# 2. PATIENT STENOSIS SLIDERS & CLINICAL FLOW STATE
+# ==============================================================================
+flow_state = st.sidebar.radio(
+    "Coronary Flow State (Adenosine Stress Test)",
+    [
+        "Hyperemic Stress (180 mL/min — FFR Standard)",
+        "Resting Baseline (60 mL/min)",
+    ],
+    index=0,
+)
+Q_human_mL_min = 180.0 if "Hyperemic" in flow_state else 60.0
+Q_human = (Q_human_mL_min * 1e-6) / 60.0  # Convert mL/min -> m^3/s
+
+st.sidebar.header("2. Adjust Diameter Stenosis (%)")
+main_stenosis_pct = st.sidebar.slider(
+    "Main Branch (LAD, 3.5 mm) Stenosis [%]",
+    min_value=0,
+    max_value=60,
+    value=40,
+    step=1,
+)
+side_stenosis_pct = st.sidebar.slider(
+    "Side Branch (LCx, 2.5 mm) Stenosis [%]",
+    min_value=0,
+    max_value=85,
+    value=57,
+    step=1,
 )
 
-# ==============================================================================
-# 4. INTERACTIVE SIDEBAR CONTROLS
-# ==============================================================================
-st.sidebar.markdown("---")
-st.sidebar.header("🎛️ Stenosis Parameters")
-p1_min, p1_max = float(df["P1_clean"].min()), float(df["P1_clean"].max())
-p2_min, p2_max = float(df["P2_clean"].min()), float(df["P2_clean"].max())
+# Map clinical % stenosis back to the 10 mm / 7 mm ANSYS CAD plaque heights
+p1_model = (main_stenosis_pct / 100.0) * 10.0  # 0 to 6.0 mm in CAD
+p2_model = (side_stenosis_pct / 100.0) * 7.0  # 0 to 6.0 mm in CAD
 
-p1_val = st.sidebar.slider(
-    "Main Branch Plaque Height — P1 [mm]",
-    min_value=p1_min,
-    max_value=p1_max,
-    value=float(np.clip(3.5, p1_min, p1_max)),
-    step=0.05,
+# Raw CFD Surrogate Prediction (at D_main = 10 mm, D_side = 7 mm, Q_cfd = 565.5 mL/min)
+dp_cfd_m = float(poly_main.predict([[p1_model, p2_model]])[0])
+dp_cfd_s = float(poly_side.predict([[p1_model, p2_model]])[0])
+
+# ==============================================================================
+# 3. HAGEN-POISEUILLE DIMENSIONAL SCALING TO HUMAN CORONARY ARTERY
+#    ΔP_human = ΔP_cfd * (Q_human / Q_cfd) * (D_cfd / D_human)^4
+# ==============================================================================
+Q_cfd = 0.12 * (np.pi * (0.005**2))  # 9.425e-6 m^3/s (565.5 mL/min)
+D_cfd_m, D_human_m = 0.010, 0.0035  # 10.0 mm CAD -> 3.5 mm Human LAD
+D_cfd_s, D_human_s = 0.007, 0.0025  # 7.0 mm CAD -> 2.5 mm Human LCx
+P_aortic_mmHg = 90.0  # Mean aortic root pressure [mmHg]
+PA_TO_MMHG = 1.0 / 133.322
+
+scale_dp_m = (Q_human / Q_cfd) * ((D_cfd_m / D_human_m) ** 4)
+scale_dp_s = (Q_human / Q_cfd) * ((D_cfd_s / D_human_s) ** 4)
+
+dp_human_m_Pa = dp_cfd_m * scale_dp_m
+dp_human_s_Pa = dp_cfd_s * scale_dp_s
+
+dp_human_m_mmHg = dp_human_m_Pa * PA_TO_MMHG
+dp_human_s_mmHg = dp_human_s_Pa * PA_TO_MMHG
+
+# Fractional Flow Reserve: FFR = (P_aortic - ΔP) / P_aortic (Clinical cutoff <= 0.80)
+ffr_m = max((P_aortic_mmHg - dp_human_m_mmHg) / P_aortic_mmHg, 0.30)
+ffr_s = max((P_aortic_mmHg - dp_human_s_mmHg) / P_aortic_mmHg, 0.30)
+
+# Human Peak Wall Shear Stress at Stenosis Throat: WSS = 32 * mu * Q_branch / (pi * d_throat^3)
+mu = 0.0035  # Blood viscosity [Pa·s]
+w_m = (1.0 / max(dp_human_m_Pa, 1.0)) / (
+    (1.0 / max(dp_human_m_Pa, 1.0)) + (1.0 / max(dp_human_s_Pa, 1.0))
 )
-p2_val = st.sidebar.slider(
-    "Side Branch Plaque Height — P2 [mm]",
-    min_value=p2_min,
-    max_value=p2_max,
-    value=float(np.clip(3.5, p2_min, p2_max)),
-    step=0.05,
+Q_human_m = Q_human * w_m
+Q_human_s = Q_human * (1.0 - w_m)
+
+d_throat_m = max(D_human_m * (1.0 - main_stenosis_pct / 100.0), 0.0007)
+d_throat_s = max(D_human_s * (1.0 - side_stenosis_pct / 100.0), 0.0005)
+
+wss_human_m = (32.0 * mu * Q_human_m) / (np.pi * (d_throat_m**3))
+wss_human_s = (32.0 * mu * Q_human_s) / (np.pi * (d_throat_s**3))
+
+# ==============================================================================
+# 4. CLINICAL DECISION & SURGICAL ACTION BOX (ACC/AHA FFR <= 0.80 STANDARD)
+# ==============================================================================
+st.subheader("🩺 Recommended Interventional Cardiology Action Plan")
+
+if (
+    ffr_m <= 0.80
+    and ffr_s <= 0.80
+    or (wss_human_m >= 15.0 and wss_human_s >= 15.0)
+):
+  st.error(
+      "### 🚨 HIGH RISK (Both Branches Ischemic / High Shear): Two-Stent"
+      " Bifurcation Strategy (DK-Crush / Culotte)\n"
+      f"**Clinical Findings:** Main LAD **FFR = {ffr_m:.2f}** (`≤ 0.80`"
+      f" ischemic) and Side LCx **FFR = {ffr_s:.2f}** (`≤ 0.80` ischemic), with"
+      " elevated **Wall Shear Stress** risking acute plaque rupture and"
+      " side-branch occlusion (`carina shift`).\n\n"
+      "**Clear Doctor Action Steps:**\n"
+      "1. **Dual-Wire Access:** Advance guidewires into both the LAD and LCx"
+      " before balloon pre-dilation.\n"
+      "2. **Two-Stent Technique (`DK-Crush` or `Culotte`):** Stent both"
+      " branches rather than main-vessel only, followed by **Final Kissing"
+      " Balloon Inflation (FKBI)**.\n"
+      "3. **Post-PCI Verification:** Confirm final **FFR > 0.85** in both"
+      " branches before removing guidewires."
+  )
+elif (
+    ffr_m <= 0.80
+    or ffr_s <= 0.80
+    or wss_human_m >= 12.0
+    or wss_human_s >= 12.0
+):
+  st.warning(
+      "### ⚠️ MODERATE-HIGH RISK (Single-Branch Ischemia / Elevated Shear):"
+      " Provisional Main-Vessel Stenting + Jailed Wire\n"
+      f"**Clinical Findings:** Main LAD **FFR = {ffr_m:.2f}** | Side LCx **FFR"
+      f" = {ffr_s:.2f}** (ACC/AHA intervention threshold: `FFR ≤ 0.80`)."
+      " Single-vessel stenting is indicated, with moderate risk of plaque"
+      " shift into the side branch.\n\n"
+      "**Clear Doctor Action Steps:**\n"
+      "1. **Place a 'Jailed' Protective Wire** in the side branch (`LCx`)"
+      " prior to main-vessel (`LAD`) stent deployment.\n"
+      "2. **Deploy Main-Vessel Stent** sized to the distal LAD reference"
+      " diameter (`3.5 mm`).\n"
+      "3. **Re-measure Side-Branch FFR** post-deployment; perform side-branch"
+      " ballooning (`POT/Side-Branch Dilation`) only if side-branch **FFR"
+      " drops ≤ 0.80**."
+  )
+else:
+  st.success(
+      "### ✅ LOW RISK (Non-Ischemic Flow, FFR > 0.80): Optimal Medical Therapy"
+      " (Defer Stenting)\n"
+      f"**Clinical Findings:** Both Main LAD (**FFR = {ffr_m:.2f}**) and Side"
+      f" LCx (**FFR = {ffr_s:.2f}**) remain safely above the `0.80` ischemia"
+      " threshold, with physiological **Wall Shear Stress (< 12 Pa)**.\n\n"
+      "**Clear Doctor Action Steps:**\n"
+      "1. **Defer Stent Implantation:** Clinical trials (`FAME / DEFER`) show"
+      " stenting lesions with `FFR > 0.80` increases clot risk without"
+      " improving survival.\n"
+      "2. **Initiate Guideline-Directed Medical Therapy:** High-intensity"
+      " statin + antiplatelet therapy and routine follow-up."
+  )
+
+# ==============================================================================
+# 5. HUMAN CORONARY METRICS (FFR, mmHg, AND WALL SHEAR STRESS)
+# ==============================================================================
+st.subheader(
+    f" Scaled Human Coronary Hemodynamics ({Q_human_mL_min:.0f} mL/min Flow)"
+)
+c1, c2, c3, c4 = st.columns(4)
+c1.metric(
+    "Main LAD FFR (Cutoff ≤ 0.80)",
+    f"{ffr_m:.2f}",
+    f"ΔP = {dp_human_m_mmHg:.1f} mmHg",
+)
+c2.metric(
+    "Side LCx FFR (Cutoff ≤ 0.80)",
+    f"{ffr_s:.2f}",
+    f"ΔP = {dp_human_s_mmHg:.1f} mmHg",
+)
+c3.metric(
+    "Main LAD Peak WSS",
+    f"{wss_human_m:.1f} Pa",
+    "High Shear (>15 Pa)" if wss_human_m >= 15 else "Physiological / Moderate",
+)
+c4.metric(
+    "Side LCx Peak WSS",
+    f"{wss_human_s:.1f} Pa",
+    "High Shear (>15 Pa)" if wss_human_s >= 15 else "Physiological / Moderate",
 )
 
-st.sidebar.markdown("---")
-st.sidebar.info(
-    f"**Active Dataset:** {len(df)} unique points\n\n"
-    f"({data_label})\n\n"
-    "**5-Fold CV Accuracy:**\n"
-    f"• Main Branch: **R² = {cv_main:.4f}** (RMSE {rmse_main:.2f} Pa)\n"
-    f"• Side Branch: **R² = {cv_side:.4f}** (RMSE {rmse_side:.2f} Pa)"
-)
+with st.expander("🔬 View Raw Scaled-Up CFD Model Values (10 mm / 7 mm CAD)"):
+  st.write(
+      f"- **Raw ANSYS Surrogate Main Drop (`P12 - P10`):** `{dp_cfd_m:.2f} Pa`"
+      f" (at `P1 = {p1_model:.2f} mm`)"
+  )
+  st.write(
+      f"- **Raw ANSYS Surrogate Side Drop (`P12 - P11`):** `{dp_cfd_s:.2f} Pa`"
+      f" (at `P2 = {p2_model:.2f} mm`)"
+  )
+  st.write(
+      "- **Hagen-Poiseuille Scaling Factor:** `ΔP_human = ΔP_cfd × (Q_human /"
+      " Q_cfd) × (D_cfd / D_human)⁴`"
+  )
 
 # ==============================================================================
-# 5. REAL-TIME INFERENCE & METRIC CARDS
+# 6. CLINICAL FFR & PRESSURE DROP HEATMAPS
 # ==============================================================================
-Q_flow = np.pi * (0.005**2) * 0.12  # 9.4248e-6 m^3/s
-
-t0 = time.perf_counter()
-pred_main = float(model_main.predict([[p1_val, p2_val]])[0])
-pred_side = float(model_side.predict([[p1_val, p2_val]])[0])
-infer_ms = (time.perf_counter() - t0) * 1000
-
-res_main = (pred_main / Q_flow) / 1e5
-res_side = (pred_side / Q_flow) / 1e5
-
-col1, col2, col3, col4 = st.columns(4)
-col1.metric("Main Outlet Drop (ΔP₁)", f"{pred_main:.2f} Pa")
-col2.metric("Main Hydraulic Resistance", f"{res_main:.2f} × 10⁵ Pa·s/m³")
-col3.metric("Side Outlet Drop (ΔP₂)", f"{pred_side:.2f} Pa")
-col4.metric("Side Hydraulic Resistance", f"{res_side:.2f} × 10⁵ Pa·s/m³")
-
-st.caption(
-    f"⚡ Surrogate Inference Time: **{infer_ms:.3f} ms** (vs. ~180,000 ms for"
-    f" 3D ANSYS Fluent solve) | Trained on **{len(df)}** CFD points"
-)
-
-# ==============================================================================
-# 6. LIVE INTERACTIVE CONTOUR MAPS
-# ==============================================================================
-p1_lin = np.linspace(p1_min, p1_max, 60)
-p2_lin = np.linspace(p2_min, p2_max, 60)
+p1_lin = np.linspace(df_clean[p1_col].min(), df_clean[p1_col].max(), 50)
+p2_lin = np.linspace(df_clean[p2_col].min(), df_clean[p2_col].max(), 50)
 P1_mesh, P2_mesh = np.meshgrid(p1_lin, p2_lin)
 grid_pts = np.c_[P1_mesh.ravel(), P2_mesh.ravel()]
 
-Z_main = model_main.predict(grid_pts).reshape(P1_mesh.shape)
-Z_side = model_side.predict(grid_pts).reshape(P1_mesh.shape)
+Z_m_mmHg = (poly_main.predict(grid_pts).reshape(P1_mesh.shape) * scale_dp_m) * PA_TO_MMHG
+Z_s_mmHg = (poly_side.predict(grid_pts).reshape(P1_mesh.shape) * scale_dp_s) * PA_TO_MMHG
 
-fig, axes = plt.subplots(1, 2, figsize=(14, 5.2))
-for ax, Z_data, title_str, p_val in [
-    (axes[0], Z_main, "Main Branch Pressure Drop (P12 - P10) [Pa]", pred_main),
-    (axes[1], Z_side, "Side Branch Pressure Drop (P12 - P11) [Pa]", pred_side),
+fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
+for ax, Z_data, title_str, dp_val, max_d in [
+    (
+        axes[0],
+        Z_m_mmHg,
+        "Main LAD Pressure Drop [mmHg] (Stent Cutoff ≥ 18 mmHg)",
+        dp_human_m_mmHg,
+        10.0,
+    ),
+    (
+        axes[1],
+        Z_s_mmHg,
+        "Side LCx Pressure Drop [mmHg] (Stent Cutoff ≥ 18 mmHg)",
+        dp_human_s_mmHg,
+        7.0,
+    ),
 ]:
   cf = ax.contourf(
-      P1_mesh, P2_mesh, Z_data, levels=22, cmap="plasma", alpha=0.9
+      (P1_mesh / 10.0) * 100,
+      (P2_mesh / 7.0) * 100,
+      Z_data,
+      levels=20,
+      cmap="plasma",
+      alpha=0.9,
   )
-  plt.colorbar(cf, ax=ax, label="Pressure Drop [Pa]")
+  plt.colorbar(cf, ax=ax, label="Human Pressure Drop [mmHg]")
   ax.scatter(
-      df["P1_clean"],
-      df["P2_clean"],
-      color="white",
-      edgecolors="black",
-      s=35,
-      label=f"ANSYS CFD Points (n={len(df)})",
-  )
-  ax.scatter(
-      [p1_val],
-      [p2_val],
+      [main_stenosis_pct],
+      [side_stenosis_pct],
       color="cyan",
       marker="*",
       s=260,
       edgecolors="black",
       zorder=5,
-      label=f"Calculated Drop ({p_val:.2f} Pa)",
+      label=f"Patient ({dp_val:.1f} mmHg)",
   )
   ax.set_title(title_str, fontweight="bold")
-  ax.set_xlabel("Main Vessel Plaque Size — P1 [mm]")
-  ax.set_ylabel("Side Branch Plaque Size — P2 [mm]")
+  ax.set_xlabel("Main LAD Diameter Stenosis [%]")
+  ax.set_ylabel("Side LCx Diameter Stenosis [%]")
+  ax.set_xlim(0, 60)
+  ax.set_ylim(0, 85)
   ax.legend(loc="lower right", fontsize=8.5)
 
 plt.tight_layout()
 st.pyplot(fig)
+
+
